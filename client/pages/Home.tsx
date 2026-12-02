@@ -11,10 +11,11 @@ import { isAlias, providerName } from "../../shared/providers";
 import { canonicalKey } from "../../shared/sources";
 import { headlines, type Story } from "../../shared/stories";
 import type { DailyRow, HomeModel, HomePageData, LifecycleRow, RecordRow } from "../../shared/types";
-import { Delta, Fig, LineChart, More, Pill, Rec, Section, Skeleton, StoryRow, StoryTable } from "../components/Wire";
+import { gapEndingAt, isStale } from "../../shared/schedule";
+import { Delta, Fig, GapNote, LineChart, More, Pill, Rec, Section, Skeleton, StaleNote, StoryRow, StoryTable } from "../components/Wire";
 import { provideFreshness } from "../lib/freshness";
 import { assembleStories, deltaIsGood, keyIndex, nameIndex, storyDelta, storyHref } from "../lib/stories";
-import { dayShort, daysLeft, hm, shortName, statusWord } from "../lib/text";
+import { dayShort, daysLeft, hm, shortName, stamp, statusWord } from "../lib/text";
 import { DAY, daysUntil, modelHref, plural, providerHref, usePageTitle } from "../lib/util";
 
 type Departure = { key: string; model: string; provider: string; providerSlug: string; retiresAt: string; replacement: string; href: string | null; source: string };
@@ -67,6 +68,19 @@ function figures(story: Story) {
   return { input, output, context };
 }
 
+/** One entry per calendar day from the first row to the last, with an empty entry where no rollup ran. */
+function everyDay(rows: DailyRow[]): ({ date: string } & Partial<DailyRow>)[] {
+  const sorted = rows.slice().sort((a, b) => a.date.localeCompare(b.date));
+  if (sorted.length === 0) return [];
+  const byDate = new Map(sorted.map((row) => [row.date, row]));
+  const out: ({ date: string } & Partial<DailyRow>)[] = [];
+  for (let t = Date.parse(`${sorted[0].date}T00:00:00Z`); t <= Date.parse(`${sorted[sorted.length - 1].date}T00:00:00Z`); t += DAY) {
+    const date = new Date(t).toISOString().slice(0, 10);
+    out.push(byDate.get(date) ?? { date });
+  }
+  return out;
+}
+
 /** Longest unchanged price is a property of the present, so it is computed here rather than stored. */
 function longestUnchanged(models: HomeModel[]): { modelId: string; days: number } | null {
   let best: { modelId: string; since: string } | null = null;
@@ -109,6 +123,7 @@ export function HomePage() {
   const cuts = todays.filter((s) => { const d = s.kind === "repriced" ? storyDelta(s) : null; return d !== null && d < 0; }).length;
   const rises = todays.filter((s) => { const d = s.kind === "repriced" ? storyDelta(s) : null; return d !== null && d > 0; }).length;
   const statuses = page.statuses;
+  const statusRead = statuses.reduce((latest, s) => (s.checkedAt > latest ? s.checkedAt : latest), "");
   const degraded = statuses.filter((s) => s.indicator !== "none" && s.indicator !== "unreachable" && s.indicator !== "unknown").length;
   const leaving = departures(page.retiring ?? [], models, keys);
   // Same window as the Retirements page's "retiring within 30 days", so the two numbers agree.
@@ -128,10 +143,11 @@ export function HomePage() {
   const leadToday = Boolean(lead && lead.at.slice(0, 10) === today);
   const leadDay = lead ? (leadToday ? `${hm(lead.at)} UTC` : `${dayShort(lead.at)}, ${hm(lead.at)} UTC`) : "";
 
-  // The index chart from the daily rollup.
-  const days = Array.isArray(daily) ? daily : [];
+  // The index chart from the daily rollup. A day with no rollup is an empty slot, so a month without
+  // readings shows as a break in the lines rather than two far-apart days drawn side by side.
+  const days = everyDay(Array.isArray(daily) ? daily : []);
   // An empty basket is written as ""; Number("") would plot it as $0.
-  const num = (v: string) => (v === "" ? NaN : Number(v));
+  const num = (v: string | undefined) => (v === undefined || v === "" ? NaN : Number(v));
   const indexSeries = [
     // Kept one value per day, gaps included, so every line's points sit over the same dates.
     { label: "Frontier", color: "#ece9e0", values: days.map((d) => num(d.frontierIn)) },
@@ -165,9 +181,15 @@ export function HomePage() {
         <span><b>{changesToday}</b> {changesToday === 1 ? "change" : "changes"} today</span>
         {cuts + rises > 0 ? <span><b class="cut">{cuts}</b> {cuts === 1 ? "cut" : "cuts"} · <b class="rise">{rises}</b> {rises === 1 ? "rise" : "rises"}</span> : null}
         <span><b>{leavingSoon}</b> retiring within 30 days</span>
-        <span>{statuses.length === 0 ? <b class="soft">status pending</b> : degraded === 0 ? <b class="cut">all operational</b> : <b class="warn">{degraded} degraded</b>}</span>
-        {checked ? <span>checked <b>{hm(checked)}</b> UTC</span> : null}
+        <span>
+          {statuses.length === 0 ? <b class="soft">status pending</b>
+            : isStale(statusRead) ? <b class="warn">status not read since {dayShort(statusRead)}</b>
+            : degraded === 0 ? <b class="cut">all operational</b>
+            : <b class="warn">{degraded} degraded</b>}
+        </span>
+        {checked ? <span class={isStale(checked) ? "warn" : ""}>{isStale(checked) ? "last checked" : "checked"} <b>{stamp(checked)}</b> UTC</span> : null}
       </div>
+      <StaleNote at={checked} />
 
       <div class="lead">
         <article>
@@ -189,6 +211,7 @@ export function HomePage() {
                   : <>Recorded at {hm(lead.at)} UTC{leadToday ? `, one of ${plural(changesToday, "change")} today` : ` on ${dayShort(lead.at)}`}.{lead.more.length ? ` Also: ${lead.more.join("; ")}.` : ""}</>}
                 {leadHref ? <> <Link to={leadHref}>Full history of {holder(lead.modelId)} →</Link></> : null}
               </p>
+              <GapNote gap={gapEndingAt(page.gaps ?? [], lead.at)} />
             </>
           ) : (
             <p class="deck">Nothing recorded yet. The first changes appear after the next check.</p>
@@ -216,7 +239,7 @@ export function HomePage() {
               <table aria-label="Provider status">
                 <tbody>
                   {statuses.map((s) => {
-                    const word = statusWord(s.indicator);
+                    const word = statusWord(s.indicator, s.checkedAt);
                     return (
                       <tr key={s.id}>
                         <td><Link to={providerHref(s.provider)} class="hl">{providerName(s.provider)}</Link></td>

@@ -59,6 +59,11 @@ export function TimeMachinePage() {
         <Skeleton />
       ) : (
         <>
+          {past.gap ? (
+            <p class="stale" role="status">
+              No readings were taken from {dayYear(past.gap.from)} to {dayYear(past.gap.to)}. This is the catalogue as last read before {dayYear(at)}; it may have changed since.
+            </p>
+          ) : null}
           {diff ? (
             <>
               <p class="note">

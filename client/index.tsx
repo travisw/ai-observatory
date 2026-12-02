@@ -7,11 +7,12 @@ import { Link, Route, Router, Routes, useLocation, useNavigate, useQuery } from 
 
 import { Palette, type PaletteMode } from "./components/Palette";
 import { ShortcutSheet } from "./components/ShortcutSheet";
-import { WireStyles } from "./components/Wire";
+import { isStale } from "../shared/schedule";
+import { StaleNote, WireStyles } from "./components/Wire";
 import { clearFreshness } from "./lib/freshness";
 import { PALETTE_EVENT } from "./lib/palette";
 import { useWatchlist } from "./lib/watch";
-import { hm } from "./lib/text";
+import { stamp } from "./lib/text";
 import { ago } from "./lib/util";
 import { AboutPage } from "./pages/About";
 import { ApiPage } from "./pages/Api";
@@ -52,17 +53,29 @@ const MORE = [
   { to: "/about", label: "About" },
 ];
 
-/** "Checked 17:02 UTC" for pages that do not carry the stamp themselves. */
-function Checked() {
+/** The newest catalogue check, for pages that do not carry the stamp themselves. */
+function useLatestCheck(): string | undefined {
   const latest = useQuery<Record<string, string>>("freshness");
-  const models = Array.isArray(latest) ? undefined : latest?.models;
-  if (!models) return null;
-  const stale = Date.now() - Date.parse(models) > 3 * 3600 * 1000;
+  return Array.isArray(latest) ? undefined : latest?.models;
+}
+
+/**
+ * "checked 17:02 UTC" today, "last checked 30 Oct, 21:53 UTC" once the readings are old. The home page
+ * carries its own stamp, so these two are only rendered elsewhere and never add a subscription there.
+ */
+function Checked() {
+  const at = useLatestCheck();
+  if (!at) return null;
+  const stale = isStale(at);
   return (
-    <span class={`small ${stale ? "warn" : "soft"}`} title={`Last check ${ago(models)}${stale ? ", overdue" : ""}`}>
-      checked <b class="mono" style={{ fontWeight: 500 }}>{hm(models)}</b> UTC
+    <span class={`small ${stale ? "warn" : "soft"}`} title={`Last check ${ago(at)}${stale ? ", overdue" : ""}`}>
+      {stale ? "last checked" : "checked"} <b class="mono" style={{ fontWeight: 500 }}>{stamp(at)}</b> UTC
     </span>
   );
+}
+
+function PageStaleNote() {
+  return <StaleNote at={useLatestCheck()} />;
 }
 
 function Nav(props: { pathname: string; onSearch: () => void; watching: number }) {
@@ -168,6 +181,7 @@ function Shell() {
             {home ? null : <Checked />}
           </div>
         </header>
+        {home ? null : <PageStaleNote />}
         <main id="main" style={{ minWidth: 0 }}>
           <Routes>
             <Route path="/" element={<HomePage />} />

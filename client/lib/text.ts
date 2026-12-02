@@ -3,6 +3,7 @@
  */
 import { longDate } from "../../shared/model";
 import { modelName } from "../../shared/providers";
+import { isStale } from "../../shared/schedule";
 import { daysUntil } from "./util";
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -24,6 +25,11 @@ export function hm(iso: string): string {
   return iso.length >= 16 ? iso.slice(11, 16) : "";
 }
 
+/** "14:03" for a stamp from today, "30 Oct, 14:03" for an older one, so a time is never read as today's by mistake. */
+export function stamp(iso: string): string {
+  return iso.slice(0, 10) === new Date().toISOString().slice(0, 10) ? hm(iso) : `${dayShort(iso)}, ${hm(iso)}`;
+}
+
 /** Today's rows show the time, older ones the date. */
 export function when(iso: string): string {
   const today = new Date().toISOString().slice(0, 10);
@@ -43,8 +49,12 @@ export function shortName(modelId: string, name?: string): string {
 
 export type PillTone = "ok" | "warn" | "bad" | "off" | "soon" | undefined;
 
-/** A provider's status indicator as one plain word. */
-export function statusWord(indicator: string): { word: string; tone: PillTone } {
+/**
+ * A provider's status indicator as one plain word. A reading older than a few hours is not today's status,
+ * so it reads "no reading" rather than repeating what the page said then.
+ */
+export function statusWord(indicator: string, checkedAt: string): { word: string; tone: PillTone } {
+  if (isStale(checkedAt)) return { word: "no reading", tone: "off" };
   switch (indicator) {
     case "none":
       return { word: "operational", tone: "ok" };
@@ -63,8 +73,9 @@ export function statusWord(indicator: string): { word: string; tone: PillTone } 
   }
 }
 
-/** Status-page prose, shortened. */
-export function statusRemark(indicator: string, description: string): string {
+/** Status-page prose, shortened. An old reading says when it was taken instead. */
+export function statusRemark(indicator: string, description: string, checkedAt: string): string {
+  if (isStale(checkedAt)) return checkedAt ? `last read ${dayShort(checkedAt)}, ${hm(checkedAt)} UTC` : "not read yet";
   if (indicator === "unreachable") return "status page not reachable";
   const text = description || "";
   if (/all systems operational/i.test(text)) return "all systems operational";

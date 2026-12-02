@@ -6,9 +6,9 @@ Live: **https://ai-observatory.view.fast/**
 
 Providers change prices, context limits, aliases and availability without announcing it, and
 edit their docs in place. This site checks every hour, writes down what moved, and keeps
-the record forever. It is built entirely on Spacefast: a Zero capsule for the archive and the
-site, and a small worker on a second space that collects on a schedule and writes in through
-the capsule's mutations.
+the record forever. It is built on Spacefast: a Zero capsule for the archive and the site, and
+a small worker on a second space that collects on a schedule and writes in through the
+capsule's mutations.
 
 ## What it tracks
 
@@ -60,34 +60,46 @@ several megabytes each, more than the capsule runtime will hold in memory. Keepi
 outside the app also means the schedule, the retries and the source list can change without
 redeploying the site, and any job can be run by hand against any environment.
 
-The worker answers `/collect/sweep`, `/collect/hosts`, `/collect/slow`, `/collect/daily` and
-`/collect/benchmarks` for the scheduler, and any single job name. The platform ends a worker
-request after 30 seconds, so the per-model hosts walk, about 450 requests, reads for 18 seconds,
-saves the last model it read on the observatory, and the next run continues from there. It accepts a request only with the scheduler's own `x-spacefast-cron`
-header or the space's `CRON_SECRET` as a bearer token. `INGEST_TOKEN` on the collector space
+The schedule lives in `shared/schedule.ts`. The worker's `/collect/next` asks the observatory
+which job is most overdue, runs that one, and reports back; when nothing is due it does nothing.
+The observatory hands each job to one caller at a time, so anything can fire `/collect/next` on
+its own clock without doubling the work: the platform cron in `collector/sf.jsonc` (about every
+ten minutes) and an outside uptime monitor both do. `/collect/<job>` runs one named job now, due
+or not. Both need the space's `CRON_SECRET` as a bearer token; `/collect/next` also accepts the
+platform scheduler's own `x-spacefast-cron` header. Scheduled calls only reach public routes, so
+the collector space is public and the secret is the gate. `INGEST_TOKEN` on the collector space
 must match the one on the observatory.
+
+The platform ends a worker request after 30 seconds, so each call runs one job, and the
+per-model hosts walk, about 450 requests, reads for 18 seconds, and the next hosts run continues
+from where it stopped. A job that fails is retried within half an hour.
+
+`/api/health.json` on the site answers 200 when every job has run within its allowance and 503
+naming the late ones. Every page keeps loading when collection stops, so this is the thing to
+watch: an uptime monitor on it is the alarm. The pages also say so themselves once the newest
+reading is more than three hours old, and a stretch with no readings is recorded, so the
+changes found when readings resume are shown as having happened some time in that stretch.
 
 Sweeps are chunked so each request stays small, and every chunk in a sweep shares one
 timestamp, so the finalize step can tell what was absent from the whole sweep rather than
 merely missing from one chunk. A sweep that returns far fewer models than are known is
 recorded and ignored rather than retiring half the archive.
 
-The daily market rollup runs on the platform's own scheduler (`crons` in `sf.jsonc`, hitting
-`/cron/rollup` with the `CRON_SECRET` bearer token) and is also run by the daily collector job.
+The daily collector job also writes the daily market rollup.
 
 ## Running the collector
 
-On the platform, a scheduled job can be run now:
+On the platform, the next due job can be run now:
 
 ```sh
-sf crons run collect-sweep --space ai-observatory-collector --header "authorization: Bearer $CRON_SECRET"
+sf crons run collect-next --space ai-observatory-collector --header "authorization: Bearer $CRON_SECRET"
 ```
 
 By hand, from any machine with node 18+, against any environment:
 
 ```sh
 INGEST_TOKEN=... OBSERVATORY_URL=https://ai-observatory.view.fast \
-  node collector/fetch-and-post.mjs [sweep|slow|daily|benchmarks|once|models|hosts|status|sources|lifecycle]
+  node collector/fetch-and-post.mjs [once|models|status|hosts|sources|lifecycle|daily|benchmarks]
 ```
 
 `backfill-litellm` replays the weekly history of LiteLLM's price file (back to 2023) into the

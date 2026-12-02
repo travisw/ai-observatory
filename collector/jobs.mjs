@@ -79,6 +79,9 @@ async function collectModels(c) {
   }
 
   const closed = await c.mutate("finalizeModels", runAt, models.length);
+  // The observatory refuses a sweep that lists far fewer models than it knows, rather than retiring them.
+  // That keeps the archive safe but is not a good read, so it fails the job and counts toward being late.
+  if (closed.ignored) throw new Error(`sweep ignored: ${models.length} listed is far below the models known`);
   c.log(`models: ${models.length} listed, +${added} ~${changed} -${closed.removed ?? 0}`);
 }
 
@@ -107,13 +110,15 @@ function trimEndpoint(e) {
  * which takes longer than one worker request may run. So the walk goes through the catalogue
  * in id order, stops at the context's deadline, and the next run continues after the last
  * model read. Each model's list is complete on its own, so a walk cut short loses nothing.
+ * The claim hands over where the last walk stopped (`c.cursor`); the report hands back where
+ * this one did, and the observatory saves it only when the run finishes cleanly.
  */
 async function collectHosts(c) {
   const catalogue = await withBackoff(() => getJson(OPENROUTER_MODELS));
   const ids = (catalogue?.data ?? []).map((m) => m.id).filter(Boolean).sort();
   if (ids.length === 0) throw new Error("openrouter returned an empty catalogue");
 
-  const { cursor } = await c.mutate("hostsCursor");
+  const cursor = c.cursor ?? "";
   // The first id after the last one read. Past the end of the list, or on a first run, the walk starts over.
   const start = Math.max(0, ids.findIndex((id) => id > cursor));
   const runAt = new Date().toISOString();
@@ -155,10 +160,11 @@ async function collectHosts(c) {
     if (batch.length >= HOST_CHUNK) await flush();
   }
   await flush();
-  await c.mutate("finalizeHosts", runAt, models, Date.now() - Date.parse(runAt), last);
   c.log(
     `hosts: ${models} of ${ids.length} models, ${endpoints} endpoints, ${skipped} skipped, +${totals.added} ~${totals.changed} -${totals.removed}, stopped after ${last}`
   );
+  if (models === 0) throw new Error(`hosts: no model's endpoints could be read (${skipped} skipped)`);
+  return { cursor: last, note: `${models} models' hosts read` };
 }
 
 /**
@@ -416,6 +422,8 @@ async function collectStatus(c) {
     c.log(`status: google unreachable (${error.message})`);
     providers.push({ provider: "google", indicator: "unreachable", description: error.message, incidents: [] });
   }
+  // Every page out at once is the worker's network, not the providers; recording it would mark them all unreachable.
+  if (providers.every((p) => p.indicator === "unreachable")) throw new Error("status: no status page could be read");
   await c.mutate("ingestStatus", providers);
   c.log(`status: ${providers.length} providers read`);
 }
@@ -480,6 +488,7 @@ async function collectDaily(c) {
     }
   }
 
+  if (trending.length + packages.length + pypi.length + repos.length === 0) throw new Error("daily: no source could be read");
   await c.mutate("ingestDaily", trending, packages, pypi, repos);
   c.log(`daily: ${trending.length} trending, ${packages.length} npm, ${pypi.length} pypi, ${repos.length} repos`);
 
@@ -584,44 +593,24 @@ export const JOBS = {
   "rebuild-records": rebuildRecords,
 };
 
-/**
- * What the schedule runs. A sweep is the catalogue and the status pages; the slow set is
- * the sources that change daily at most; the hosts walk runs hourly on its own, one stretch
- * of the catalogue per run; the leaderboards are read once a day on their own schedule so a
- * slow zip never delays the signals. The backfill and the records rebuild only ever run when
- * named.
- */
-export const SCHEDULES = {
-  sweep: ["models", "status"],
-  slow: ["sources", "lifecycle"],
-  hosts: ["hosts"],
-  daily: ["daily"],
-  benchmarks: ["benchmarks"],
-  once: ["models", "status", "sources", "lifecycle", "hosts", "benchmarks"],
-};
-
 /** Jobs that rewrite part of the archive. Never reachable from the worker, only from a prompt. */
 export const BY_HAND_ONLY = new Set(["backfill-litellm", "rebuild-records"]);
 
 /**
- * Runs the named jobs in order and reports on each. A broken source does not stop the others
- * from being archived, so the whole run fails only after every job has had its turn.
+ * Runs one job and reports how it went: `ok`, the `error` when it failed, how long it took, and
+ * whatever the job hands back for the observatory to keep (the hosts walk's stopping point).
  */
-export async function runJobs(c, names) {
-  const results = [];
-  for (const name of names) {
-    const job = JOBS[name];
-    if (!job) throw new Error(`unknown job: ${name}`);
-    const started = Date.now();
-    try {
-      await job(c);
-      results.push({ job: name, ok: true, ms: Date.now() - started });
-    } catch (error) {
-      c.log(`${name}: FAILED ${error.message}`);
-      results.push({ job: name, ok: false, ms: Date.now() - started, error: error.message });
-    }
+export async function runJob(c, name) {
+  const job = JOBS[name];
+  const started = Date.now();
+  if (!job) return { job: name, ok: false, ms: 0, error: `unknown job: ${name}` };
+  try {
+    const report = await job(c);
+    return { job: name, ok: true, ms: Date.now() - started, report: report ?? undefined };
+  } catch (error) {
+    c.log(`${name}: FAILED ${error.message}`);
+    return { job: name, ok: false, ms: Date.now() - started, error: error.message };
   }
-  return results;
 }
 
 export { SOURCES, googleStatus, isoWeek, statuspageIncident, trimEndpoint, trimModel };

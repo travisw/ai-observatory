@@ -18,6 +18,7 @@ import {
 } from "../shared/model";
 import { BENCHMARKS, benchmarkSpec, looseKey, looseSlug, providerFromOrg, splitVariant } from "../shared/benchmarks";
 import { isAlias, modelName, providerName } from "../shared/providers";
+import { GAP_MS, JOBS, type Gap, type JobState, isStale, lateJobs, pickJob } from "../shared/schedule";
 import { FIRST_PARTY, canonicalKey, canonicalProvider } from "../shared/sources";
 import {
   corroborate,
@@ -36,9 +37,9 @@ import {
 import type { ArchiveEvent, HostEvent, LifecycleEvent, ModelRow } from "../shared/types";
 
 /**
- * The capsule does not fetch anything. Collection runs on a schedule outside the app
- * (see `collector/fetch-and-post.mjs`) and writes in through the mutations below, which
- * keeps the schedule, the retries and the source list changeable without a redeploy.
+ * The capsule does not fetch anything. Collection runs in the collector worker (see
+ * `collector/handler.mjs`), which asks `claimJob` what is due, runs it, and writes in
+ * through the mutations below. The schedule itself lives in `shared/schedule.ts`.
  *
  * Everything that makes this an archive lives here: the schema, the diffing, the
  * history, the public feeds, and the console.
@@ -65,6 +66,44 @@ function later(a: string, b: string): string {
 async function retireHosts(ctx: Ctx, modelId: string) {
   const hosts = await ctx.db.hosts.withIndex("by_model", (range: any) => range.eq("modelId", modelId)).collect();
   for (const host of hosts) if (host.active === true) await ctx.db.hosts.update(host.id, { active: false });
+}
+
+/** Where each collection job stands, from its `job:<name>` row in `cursors`. */
+async function jobStates(ctx: Ctx): Promise<Map<string, JobState>> {
+  const states = new Map<string, JobState>();
+  for (const spec of JOBS) {
+    const row = await ctx.db.cursors.withIndex("by_job", (range: any) => range.eq("job", `job:${spec.job}`)).first();
+    if (row) states.set(spec.job, JSON.parse(String(row.cursor)) as JobState);
+  }
+  return states;
+}
+
+async function saveJobState(ctx: Ctx, job: string, state: JobState) {
+  const row = await ctx.db.cursors.withIndex("by_job", (range: any) => range.eq("job", `job:${job}`)).first();
+  const patch = { cursor: JSON.stringify(state), at: state.startedAt };
+  if (row) await ctx.db.cursors.update(row.id, patch);
+  else await ctx.db.cursors.insert({ job: `job:${job}`, ...patch });
+}
+
+/**
+ * Records a stretch with no readings from `source` that ends with this run, so pages can say that what this
+ * run finds changed some time inside it. Call before the run's own poll row is written.
+ */
+async function noteGap(ctx: Ctx, source: string, at: string) {
+  // The job's own last good run, kept per job, so a source that stopped while others kept writing polls is
+  // still found. Before the first scheduled run there is no such record yet, so the recent polls stand in.
+  let prior = (await jobStates(ctx)).get(source)?.okAt ?? "";
+  if (!prior) {
+    const polls = await ctx.db.polls.withIndex("by_at").order("desc").take(400);
+    prior = String(polls.find((row: any) => row.source === source && row.ok === true && String(row.at) < at)?.at ?? "");
+  }
+  if (!prior || prior >= at || Date.parse(at) - Date.parse(prior) < GAP_MS) return;
+  await ctx.db.cursors.insert({ job: `gap:${source}`, cursor: prior, at });
+}
+
+async function gapsFor(ctx: Ctx, source: string): Promise<Gap[]> {
+  const rows = await ctx.db.cursors.withIndex("by_job", (range: any) => range.eq("job", `gap:${source}`)).collect();
+  return rows.map((row: any) => ({ from: String(row.cursor), to: String(row.at) })).sort((a: Gap, b: Gap) => b.to.localeCompare(a.to));
 }
 
 /** The rows of the newest daily snapshot, from rows read newest first. One daily run writes one `at` for all its rows. */
@@ -492,9 +531,10 @@ export default capsule({
         expirationDate: row.expirationDate, aaIntelligence: row.aaIntelligence, active: row.active,
       });
       const slimEvent = (e: any) => ({ id: e.id, at: e.at, kind: e.kind, modelId: e.modelId, provider: e.provider, field: e.field, oldValue: e.oldValue, newValue: e.newValue });
+      const gaps = await gapsFor(ctx as unknown as Ctx, "models");
       return {
         models: models.map(slim), events: events.map(slimEvent), hostEvents, lifecycleEvents, sourceEvents,
-        statuses, statusEvents, incidents, records, retiring, cheapest: cheapest.map(slim), freshness, sweeps: sweeps.reverse(),
+        statuses, statusEvents, incidents, records, retiring, cheapest: cheapest.map(slim), freshness, sweeps: sweeps.reverse(), gaps,
       };
     }),
 
@@ -526,7 +566,8 @@ export default capsule({
       const lifecycleEvents = await stretch((since) => (since ? ctx.db.lifecycleEvents.withIndex("by_at", (range) => range.gte("at", since)) : ctx.db.lifecycleEvents.withIndex("by_at")).order("desc").take(400), 400);
       const sourceEvents = await stretch((since) => (since ? ctx.db.sourceEvents.withIndex("by_at", (range) => range.gte("at", since)) : ctx.db.sourceEvents.withIndex("by_at")).order("desc").take(400), 400);
       const within = <T extends { at: unknown }>(rows: T[]) => (from ? rows.filter((row) => String(row.at) >= from) : rows);
-      return { events: within(events), hostEvents: within(hostEvents), lifecycleEvents: within(lifecycleEvents), sourceEvents: within(sourceEvents), from, more };
+      const gaps = await gapsFor(ctx as unknown as Ctx, "models");
+      return { events: within(events), hostEvents: within(hostEvents), lifecycleEvents: within(lifecycleEvents), sourceEvents: within(sourceEvents), from, more, gaps };
     }),
 
     /**
@@ -628,7 +669,8 @@ export default capsule({
         .withIndex("by_provider_date", (range) => range.eq("provider", canonical).gte("date", dailySince))
         .order("asc")
         .take(200);
-      return { models, events, status, statusEvents, incidents, lifecycle, daily };
+      const gaps = await gapsFor(ctx as unknown as Ctx, "status");
+      return { models, events, status, statusEvents, incidents, lifecycle, daily, gaps };
     }),
 
     compareModels: query(async (ctx, ids: string[]) => {
@@ -652,7 +694,8 @@ export default capsule({
       const statuses = await ctx.db.providerStatus.withIndex("by_provider").order("asc").take(50);
       const statusEvents = await ctx.db.statusEvents.withIndex("by_at", (range) => range.gte("at", since)).order("desc").take(1000);
       const incidents = await ctx.db.incidents.withIndex("by_started", (range) => range.gte("startedAt", since)).order("desc").take(1000);
-      return { statuses, statusEvents, incidents };
+      const gaps = await gapsFor(ctx as unknown as Ctx, "status");
+      return { statuses, statusEvents, incidents, gaps };
     }),
 
     dailyStats: query(async (ctx, days: number) => {
@@ -734,7 +777,9 @@ export default capsule({
         cursor = page.continueCursor;
       }
       const models = [...state.values()].filter((row) => row.active === true && String(row.firstSeenAt ?? "") <= at);
-      return { at, models, walked };
+      // A moment inside a stretch with no readings shows the last reading before it, and says so.
+      const gap = (await gapsFor(ctx as unknown as Ctx, "models")).find((g) => g.from <= at && at < g.to) ?? null;
+      return { at, models, walked, gap };
     }),
 
     /**
@@ -772,9 +817,12 @@ export default capsule({
       return out;
     }),
 
-    /** Most recent successful run per source, so the console can say how fresh it is. */
+    /**
+     * Most recent successful run per source, so the pages can say how fresh they are. About nine days of
+     * runs, so a source read once a day is still found while the hourly ones run.
+     */
     freshness: query(async (ctx) => {
-      const recent = await ctx.db.polls.withIndex("by_at").order("desc").take(60);
+      const recent = await ctx.db.polls.withIndex("by_at").order("desc").take(1000);
       const latest: Record<string, string> = {};
       for (const row of recent) {
         const source = String(row.source);
@@ -970,6 +1018,7 @@ export default capsule({
         await ctx.db.cursors.insert({ job: "retired-hosts", cursor: "done", at });
       }
 
+      await noteGap(ctx as unknown as Ctx, "models", at);
       await ctx.db.polls.insert({
         at,
         source: "models",
@@ -1042,22 +1091,71 @@ export default capsule({
       return { ok: true, added, changed, removed };
     }),
 
-    /** The last model the hosts walk read, or "" before the first run. */
-    hostsCursor: mutation(async (ctx, token: string) => {
+    /**
+     * Hands the collector one job and holds it for `holdMs`, so two callers firing together never run the
+     * same work twice. With `only` set, that job is claimed whether due or not (a run by hand); otherwise the
+     * most overdue job is, or none. `busy` means another run holds the claim. `cursor` is where the hosts
+     * walk stopped, which only the hosts job reads.
+     *
+     * Two claims that overlap can both read the claim as free, so a caller confirms a moment later by calling
+     * again with `confirm` set: by then both writes have landed, the later one has won, and only its owner
+     * reads `held: true`.
+     */
+    claimJob: mutation(async (ctx, token: string, owner: string, holdMs: number, only: string, confirm?: boolean) => {
       if (!allowed(ctx, token)) return { ok: false, error: "unauthorized" };
-      const row = await ctx.db.cursors.withIndex("by_job", (range) => range.eq("job", "hosts")).first();
-      return { ok: true, cursor: row ? String(row.cursor) : "" };
+      const db = (ctx as unknown as Ctx).db;
+      const at = now();
+      const lease = await db.cursors.withIndex("by_job", (range: any) => range.eq("job", "lease")).first();
+      if (confirm) return { ok: true, held: Boolean(lease) && String(lease.cursor) === owner && String(lease.at) > at };
+      if (lease && String(lease.cursor) !== "" && String(lease.at) > at) return { ok: true, busy: true, job: "", cursor: "" };
+
+      const states = await jobStates(ctx as unknown as Ctx);
+      const job = only || pickJob(states, Date.now()) || "";
+      if (!job) return { ok: true, busy: false, job: "", cursor: "" };
+
+      // Up to six hours, for a replay of years of history by hand; the worker asks for a minute.
+      const until = new Date(Date.now() + Math.min(Math.max(Number(holdMs) || 60_000, 10_000), 6 * 3_600_000)).toISOString();
+      if (lease) await db.cursors.update(lease.id, { cursor: owner, at: until });
+      else await db.cursors.insert({ job: "lease", cursor: owner, at: until });
+      if (JOBS.some((spec) => spec.job === job)) {
+        const prior = states.get(job);
+        await saveJobState(ctx as unknown as Ctx, job, { startedAt: at, okAt: prior?.okAt ?? "", error: prior?.error ?? "", finished: false });
+      }
+      const walk = job === "hosts" ? await db.cursors.withIndex("by_job", (range: any) => range.eq("job", "hosts")).first() : null;
+      return { ok: true, busy: false, job, cursor: walk ? String(walk.cursor) : "" };
     }),
 
-    /** Marks the end of a hosts run so freshness can report it, and saves where the walk stopped. */
-    finalizeHosts: mutation(async (ctx, token: string, runAt: string, models: number, ms: number, cursor: string) => {
+    /**
+     * Closes a claimed job: records how it went, saves where the hosts walk stopped, and lets the claim go.
+     * A failure is written to the collector record too, so it shows on Pulse next to the good runs.
+     */
+    finishJob: mutation(async (ctx, token: string, owner: string, job: string, error: string, report: { cursor?: string; note?: string; ms?: number }) => {
       if (!allowed(ctx, token)) return { ok: false, error: "unauthorized" };
-      const at = runAt || now();
-      const row = await ctx.db.cursors.withIndex("by_job", (range) => range.eq("job", "hosts")).first();
-      if (row) await ctx.db.cursors.update(row.id, { cursor, at });
-      else await ctx.db.cursors.insert({ job: "hosts", cursor, at });
-      await ctx.db.polls.insert({ at, source: "hosts", ok: true, note: `${models} models' hosts read`, ms: String(ms ?? 0) });
-      return { ok: true };
+      const db = (ctx as unknown as Ctx).db;
+      const at = now();
+      const failed = String(error ?? "") !== "";
+      const ms = String(report?.ms ?? 0);
+
+      if (job === "hosts" && !failed && report?.cursor) {
+        const walk = await db.cursors.withIndex("by_job", (range: any) => range.eq("job", "hosts")).first();
+        if (walk) await db.cursors.update(walk.id, { cursor: report.cursor, at });
+        else await db.cursors.insert({ job: "hosts", cursor: report.cursor, at });
+        await db.polls.insert({ at, source: "hosts", ok: true, note: report.note ?? "", ms });
+      }
+      if (failed) await db.polls.insert({ at, source: job, ok: false, note: String(error).slice(0, 300), ms });
+
+      if (JOBS.some((spec) => spec.job === job)) {
+        const prior = (await jobStates(ctx as unknown as Ctx)).get(job);
+        await saveJobState(ctx as unknown as Ctx, job, {
+          startedAt: prior?.startedAt ?? at,
+          okAt: failed ? prior?.okAt ?? "" : at,
+          error: failed ? String(error).slice(0, 300) : "",
+          finished: true,
+        });
+      }
+      const lease = await db.cursors.withIndex("by_job", (range: any) => range.eq("job", "lease")).first();
+      if (lease && String(lease.cursor) === owner) await db.cursors.update(lease.id, { cursor: "", at });
+      return { ok: true, late: lateJobs(await jobStates(ctx as unknown as Ctx), Date.now()).map((l) => l.job) };
     }),
 
     /**
@@ -1344,6 +1442,7 @@ export default capsule({
         }
       }
 
+      await noteGap(ctx as unknown as Ctx, "status", at);
       await ctx.db.polls.insert({
         at,
         source: "status",
@@ -1544,7 +1643,9 @@ ${entries}
 
     apiChanges: endpoint({ method: "GET", path: "/api/changes.json" }, async (raw, req) => {
       const stories = await filteredStories(raw as unknown as Ctx, req.query, 200);
-      return json({ generatedAt: now(), stories: stories.map(publicStory) }, API_HEADERS);
+      // Stretches with no readings. A change dated at a gap's end happened some time inside the gap.
+      const gaps = await gapsFor(raw as unknown as Ctx, "models");
+      return json({ generatedAt: now(), stories: stories.map(publicStory), gaps }, API_HEADERS);
     }),
 
     apiModels: endpoint({ method: "GET", path: "/api/models.json" }, async (raw, req) => {
@@ -1735,16 +1836,28 @@ ${urls.map((u) => `  <url><loc>${escapeXml(u.loc)}</loc><lastmod>${escapeXml(u.l
       const providers = new Set(active.map((m) => String(m.provider).replace(/^~/, "")));
       const stories = await filteredStories(ctx, new URLSearchParams(), 6);
       const lead = stories.find((s) => !s.source && s.kind !== "drift");
-      return card("AI Observatory", "The changelog AI providers don't publish", lead ? lead.headline : "", `${active.length} models · ${providers.size} providers · checked every hour`);
+      const lastSeen = active.reduce((latest, m) => later(latest, String(m.lastSeenAt ?? "")), "");
+      const checked = isStale(lastSeen) ? `last checked ${longDate(lastSeen)}` : "checked every hour";
+      return card("AI Observatory", "The changelog AI providers don't publish", lead ? lead.headline : "", `${active.length} models · ${providers.size} providers · ${checked}`);
     }),
 
-    /** Platform cron: the daily rollup. Guarded by CRON_SECRET so only the scheduler can run it. */
-    cronRollup: endpoint({ method: "GET", path: "/cron/rollup", readOnly: false }, async (ctx, req) => {
-      const secret = ctx.env.CRON_SECRET;
-      const header = req.headers.get("authorization") ?? "";
-      if (!secret || header !== `Bearer ${secret}`) return json({ ok: false, error: "unauthorized" }, { status: 401 });
-      const result = await rollup(ctx, now().slice(0, 10));
-      return json({ ok: true, ...result });
+    /**
+     * Whether collection is keeping up: 200 when every job has run within its allowance, 503 naming the
+     * late ones otherwise. An uptime monitor watching this is the alarm for a stalled collector, since
+     * every page still loads when the data stops moving.
+     */
+    health: endpoint({ method: "GET", path: "/api/health.json" }, async (raw) => {
+      const ctx = raw as unknown as Ctx;
+      const states = await jobStates(ctx);
+      const late = lateJobs(states, Date.now());
+      const jobs = JOBS.map((spec) => {
+        const state = states.get(spec.job);
+        return { job: spec.job, everyMinutes: spec.everyMinutes, lastGoodRun: state?.okAt ?? "", lastStarted: state?.startedAt ?? "", lastError: state?.error ?? "" };
+      });
+      return json(
+        { ok: late.length === 0, checkedAt: now(), late: late.map((l) => l.job), jobs },
+        { status: late.length === 0 ? 200 : 503, headers: { "Cache-Control": "no-store", "Access-Control-Allow-Origin": "*" } }
+      );
     }),
   },
 });

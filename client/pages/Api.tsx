@@ -54,6 +54,7 @@ export function ApiPage() {
           <Row left="JSON" path={`/api/model.json?id=${EXAMPLE}`} what="one model: current row, every change, hosts, lifecycle, other listings, published benchmark results" />
           <Row left="JSON" path="/api/index.json" what="the token price index, daily" />
           <Row left="JSON" path="/api/status.json" what="provider status and incidents" />
+          <Row left="JSON" path="/api/health.json" what="whether collection is keeping up: 200 when every job is on time, 503 naming the late ones; never cached" />
           <Row left="JSON" path="/api/retiring.json" what="announced retirements and listing expiries" />
           <Row left="JSON" path="/api/records.json" what="the records" />
           <Row left="JSON" path="/api/benchmarks.json" what="the leaderboards read, with their slugs" />

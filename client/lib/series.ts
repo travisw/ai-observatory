@@ -1,7 +1,7 @@
 /**
  * Turns archive rows into things a chart can draw: step series, sparkline samples, uptime days.
  */
-import type { ArchiveEvent, IncidentRow, ModelRow, SourceEventRow, StatusEvent, StatusRow } from "../../shared/types";
+import type { ArchiveEvent, Gap, IncidentRow, ModelRow, SourceEventRow, StatusEvent, StatusRow } from "../../shared/types";
 import { DAY, perM } from "./util";
 
 export type StepPoint = { t: number; value: number };
@@ -93,15 +93,21 @@ export function indicatorState(indicator: string): DayState {
 /**
  * One state per day for the last `days`, oldest first. Built from the provider's indicator
  * transitions walked backwards from its current state, with incidents layered on top. Days
- * before anything was recorded are "none", never assumed up.
+ * before anything was recorded, days inside a stretch with no readings (`gaps`), and days
+ * after the last reading are "none", never assumed up. An incident still open at the last
+ * reading counts only up to that reading.
  */
 export function uptimeDays(
   status: StatusRow | null | undefined,
   transitions: StatusEvent[],
   incidents: IncidentRow[],
   days = 90,
+  gaps: Gap[] = [],
 ): { day: string; state: DayState }[] {
-  const now = Date.now();
+  const lastReading = status?.checkedAt ? Date.parse(status.checkedAt) : NaN;
+  const now = Number.isFinite(lastReading) ? Math.min(Date.now(), lastReading) : Date.now();
+  const today = Date.now();
+  const unread = gaps.map((g) => ({ from: Date.parse(g.from), to: Date.parse(g.to) }));
   const out: { day: string; state: DayState }[] = [];
   const own = transitions.slice().sort((a, b) => b.at.localeCompare(a.at));
   const earliest = Math.min(
@@ -110,12 +116,14 @@ export function uptimeDays(
     status?.checkedAt ? Date.parse(status.checkedAt) : Infinity,
   );
   for (let i = days - 1; i >= 0; i--) {
-    const dayStart = new Date(now - i * DAY);
+    const dayStart = new Date(today - i * DAY);
     dayStart.setUTCHours(0, 0, 0, 0);
     const from = dayStart.getTime();
     const to = from + DAY;
     const day = dayStart.toISOString().slice(0, 10);
-    if (!Number.isFinite(earliest) || to < earliest) {
+    const afterLastReading = from > now;
+    const insideGap = unread.some((g) => g.from < from && to <= g.to);
+    if (!Number.isFinite(earliest) || to < earliest || afterLastReading || insideGap) {
       out.push({ day, state: "none" });
       continue;
     }

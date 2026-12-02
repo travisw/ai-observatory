@@ -2,6 +2,9 @@
  * Row shapes as the client sees them. Every table field is a string or boolean; numbers and
  * dates travel as strings (ISO 8601 UTC for dates, dollars per token for prices).
  */
+import type { Gap } from "./schedule";
+
+export type { Gap };
 
 export type ModelRow = {
   id: string;
@@ -236,7 +239,7 @@ export type TrendRow = { id: string; at: string; rank: string; modelId: string; 
 export type PkgRow = { id: string; at: string; pkg: string; downloads: string };
 export type PypiRow = { id: string; at: string; pkg: string; lastDay: string; lastWeek: string; lastMonth: string };
 export type RepoRow = { id: string; at: string; repo: string; stars: string; forks: string; openIssues: string };
-export type ChangesData = { events: ArchiveEvent[]; hostEvents: HostEvent[]; lifecycleEvents: LifecycleEvent[]; sourceEvents: SourceEventRow[]; from: string; more: boolean };
+export type ChangesData = { events: ArchiveEvent[]; hostEvents: HostEvent[]; lifecycleEvents: LifecycleEvent[]; sourceEvents: SourceEventRow[]; from: string; more: boolean; gaps: Gap[] };
 export type PulseData ={ trending: TrendRow[]; packages: PkgRow[]; pypi: PypiRow[]; repos: RepoRow[]; polls: PollRow[] };
 
 export type Page<T> = { page: T[]; continueCursor: string | null; isDone: boolean };
@@ -261,12 +264,15 @@ export type ProviderPageData = {
   incidents: IncidentRow[];
   lifecycle: LifecycleRow[];
   daily: ProviderDailyRow[];
+  /** Stretches with no status reading. */
+  gaps: Gap[];
 };
 
-export type StatusPageData = { statuses: StatusRow[]; statusEvents: StatusEvent[]; incidents: IncidentRow[] };
+export type StatusPageData = { statuses: StatusRow[]; statusEvents: StatusEvent[]; incidents: IncidentRow[]; gaps: Gap[] };
 export type RetiringData = { lifecycle: LifecycleRow[]; expiring: ModelRow[] };
 export type GraveyardData = { retired: ModelRow[]; lifecycle: LifecycleRow[] };
-export type CatalogueAtData = { at: string; models: ModelRow[] };
+/** `gap` is set when the moment falls in a stretch with no readings; the models are then the last reading before it. */
+export type CatalogueAtData = { at: string; models: ModelRow[]; gap: Gap | null };
 export type HostsOverviewRow = { modelId: string; cheapestHost: string; cheapestIn: string; hosts: string };
 export type CompareData = { models: ModelRow[]; events: ArchiveEvent[]; lifecycle: LifecycleRow[] };
 
@@ -294,4 +300,6 @@ export type HomePageData = {
   cheapest: HomeModel[];
   freshness: Record<string, string>;
   sweeps: { at: string; listed: number }[];
+  /** Stretches with no catalogue reading, newest first. */
+  gaps: Gap[];
 };

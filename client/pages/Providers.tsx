@@ -49,7 +49,7 @@ export function ProvidersPage() {
             <thead><tr><th>Provider</th><th class="n">Models</th><th class="n">Aliases</th><th class="n">Changes, 7 days</th><th>Status</th><th>Note</th></tr></thead>
             <tbody>
               {rows.map((r) => {
-                const word = r.status ? statusWord(r.status.indicator) : null;
+                const word = r.status ? statusWord(r.status.indicator, r.status.checkedAt) : null;
                 return (
                   <tr key={r.slug} data-feed-row>
                     <td><Link to={providerHref(r.slug)} class="hl">{providerName(r.slug)}</Link></td>
@@ -57,7 +57,7 @@ export function ProvidersPage() {
                     <td class="n soft">{r.aliases || "—"}</td>
                     <td class={`n ${r.changes ? "acc" : "soft"}`}>{r.changes || "—"}</td>
                     <td>{word ? <Pill tone={word.tone}>{word.word}</Pill> : <span class="soft small">no status page</span>}</td>
-                    <td class="soft small">{r.status ? statusRemark(r.status.indicator, r.status.description) : ""}</td>
+                    <td class="soft small">{r.status ? statusRemark(r.status.indicator, r.status.description, r.status.checkedAt) : ""}</td>
                   </tr>
                 );
               })}

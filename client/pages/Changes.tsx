@@ -7,7 +7,7 @@ import { useNavigate, useQuery } from "@spacefast/zero/client";
 import { providerName } from "../../shared/providers";
 import type { Story } from "../../shared/stories";
 import type { ChangesData, ModelRow } from "../../shared/types";
-import { Chip, DayRow, Empty, PageHead, Section, Select, Skeleton, StoryRow, StoryTable } from "../components/Wire";
+import { Chip, DayRow, Empty, GapNote, PageHead, Section, Select, Skeleton, StoryRow, StoryTable } from "../components/Wire";
 import { KIND_GROUPS, assembleStories, keyIndex, kindInGroup, nameIndex, storyHref } from "../lib/stories";
 import { dayLabel, plural, usePageTitle, useSearchParams } from "../lib/util";
 import { matchesWatch, useWatchlist } from "../lib/watch";
@@ -94,6 +94,7 @@ export function ChangesPage() {
           </>
         }
       >
+        {loading ? null : (data.gaps ?? []).filter((gap) => !data.from || gap.to >= data.from).map((gap) => <GapNote key={gap.to} gap={gap} />)}
         {loading ? (
           <Skeleton rows={8} />
         ) : stories.length === 0 ? (

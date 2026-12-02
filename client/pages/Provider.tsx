@@ -39,9 +39,9 @@ export function ProviderPage() {
 
   const active = models.filter((m) => m.active);
   const retired = models.filter((m) => !m.active);
-  const days = uptimeDays(data.status, data.statusEvents, data.incidents, 90);
+  const days = uptimeDays(data.status, data.statusEvents, data.incidents, 90, data.gaps);
   const sum = uptimeSummary(days);
-  const word = data.status ? statusWord(data.status.indicator) : null;
+  const word = data.status ? statusWord(data.status.indicator, data.status.checkedAt) : null;
 
   const daily = data.daily;
   const medianSeries: StepSeries[] = daily.length > 1 ? [
@@ -75,7 +75,7 @@ export function ProviderPage() {
         <div class="stats">
           <div class="stat">
             <div class="v"><Pill tone={word?.tone}>{word?.word}</Pill></div>
-            <div class="l">{statusRemark(data.status.indicator, data.status.description)}</div>
+            <div class="l">{statusRemark(data.status.indicator, data.status.description, data.status.checkedAt)}</div>
           </div>
           <div class="stat">
             <div class="v"><UptimeStrip days={days} label={`${name} over the last 90 days`} /></div>

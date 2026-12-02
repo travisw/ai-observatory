@@ -7,6 +7,7 @@
 import type { ComponentChildren } from "preact";
 import { Link } from "@spacefast/zero/client";
 
+import { type Gap, isStale } from "../../shared/schedule";
 import type { Story } from "../../shared/stories";
 import type { DayState } from "../lib/series";
 import { deltaIsGood, storyDelta } from "../lib/stories";
@@ -110,6 +111,7 @@ const CSS = `
 .wire .days i.up{background:var(--cut)}.wire .days i.degraded{background:var(--warn)}.wire .days i.down{background:var(--rise)}
 .wire .sk{background:var(--bg2);border-radius:2px}
 .wire .note{font-size:12.5px;color:var(--soft);line-height:1.5;max-width:66ch}
+.wire p.stale{border:1px solid var(--warn);color:var(--warn);padding:8px 12px;margin:14px 0 0;font-size:13.5px;max-width:none}
 .wire .skip{position:absolute;left:-9999px}.wire .skip:focus{left:8px;top:8px;z-index:50;background:var(--fg);color:var(--bg);padding:6px 10px}
 .wire .dialog{position:fixed;inset:0;z-index:60;background:rgba(0,0,0,.6);display:flex;align-items:flex-start;justify-content:center;padding:10vh 16px}
 .wire .dialog>div{width:100%;max-width:560px;background:var(--bg2);border:1px solid var(--rule);max-height:70vh;display:flex;flex-direction:column}
@@ -126,6 +128,26 @@ const CSS = `
 /** Rendered once by the shell. */
 export function WireStyles() {
   return <style>{CSS}</style>;
+}
+
+/** Says plainly when readings have stopped, so an old page never passes for today's. Nothing when they are current. */
+export function StaleNote(props: { at: string | undefined }) {
+  if (!props.at || !isStale(props.at)) return null;
+  return (
+    <p class="stale" role="status">
+      No new readings since {dayShort(props.at)}, {hm(props.at)} UTC. Everything on this page is as of then.
+    </p>
+  );
+}
+
+/** Says that changes first seen when readings resumed happened some time during the gap, not at that moment. */
+export function GapNote(props: { gap: Gap | undefined }) {
+  if (!props.gap) return null;
+  return (
+    <p class="note">
+      No readings were taken from {dayShort(props.gap.from)}, {hm(props.gap.from)} to {dayShort(props.gap.to)}, {hm(props.gap.to)} UTC. Changes dated {dayShort(props.gap.to)}, {hm(props.gap.to)} happened some time in that stretch.
+    </p>
+  );
 }
 
 /** A page heading with its one-line deck and optional actions on the right. */
