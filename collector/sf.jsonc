@@ -9,7 +9,8 @@
   },
   // One schedule asks for whatever is most overdue (see shared/schedule.ts). Shorthand counts
   // runs per unit: "6h" is six runs an hour, about every ten minutes. Scheduled calls reach only
-  // public routes, so this space is public and the handler checks CRON_SECRET.
+  // public routes, so /collect/next is shared publicly (the rest of the space is private) and the
+  // handler checks the platform's cron header or CRON_SECRET.
   "crons": [
     { "path": "/collect/next", "schedule": "6h" }
   ]
