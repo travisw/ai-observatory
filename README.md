@@ -62,15 +62,13 @@ redeploying the site, and any job can be run by hand against any environment.
 
 The schedule lives in `shared/schedule.ts`. The worker's `/collect/next` asks the observatory
 which job is most overdue, runs that one, and reports back; when nothing is due it does nothing.
-The observatory hands each job to one caller at a time, so any timer can ask for the due work on
-its own clock without doubling it: the platform cron in `collector/sf.jsonc` (about every ten
-minutes) calls `/collect/next`, and a GitHub Actions workflow (`.github/workflows/collect.yml`,
-every fifteen minutes) runs `fetch-and-post.mjs due`, which does the same from outside.
-`/collect/<job>` runs one named job now, due or not. Both routes need the space's `CRON_SECRET`
-as a bearer token; `/collect/next` also accepts the platform scheduler's own `x-spacefast-cron`
-header. Scheduled calls only reach public routes, so `/collect/next` is shared publicly and the
-secret is the gate; the rest of the collector space is private. `INGEST_TOKEN` on the collector
-space and in the repository's Actions secrets must match the one on the observatory.
+The observatory hands each job to one caller at a time, so anything can fire `/collect/next` on
+its own clock without doubling the work: the platform cron in `collector/sf.jsonc` (about every
+ten minutes) and an outside uptime monitor both do. `/collect/<job>` runs one named job now, due
+or not. Both need the space's `CRON_SECRET` as a bearer token; `/collect/next` also accepts the
+platform scheduler's own `x-spacefast-cron` header. Scheduled calls only reach public routes, so
+the collector space is public and the secret is the gate. `INGEST_TOKEN` on the collector space
+must match the one on the observatory.
 
 The platform ends a worker request after 30 seconds, so each call runs one job, and the
 per-model hosts walk, about 450 requests, reads for 18 seconds, and the next hosts run continues
@@ -78,8 +76,7 @@ from where it stopped. A job that fails is retried within half an hour.
 
 `/api/health.json` on the site answers 200 when every job has run within its allowance and 503
 naming the late ones. Every page keeps loading when collection stops, so this is the thing to
-watch. The workflow checks it once a day and fails, which sends an email, when a job is late; an
-uptime monitor on it works too. The pages also say so themselves once the newest
+watch: an uptime monitor on it is the alarm. The pages also say so themselves once the newest
 reading is more than three hours old, and a stretch with no readings is recorded, so the
 changes found when readings resume are shown as having happened some time in that stretch.
 
@@ -102,11 +99,8 @@ By hand, from any machine with node 18+, against any environment:
 
 ```sh
 INGEST_TOKEN=... OBSERVATORY_URL=https://ai-observatory.view.fast \
-  node collector/fetch-and-post.mjs [due|once|models|status|hosts|sources|lifecycle|daily|benchmarks]
+  node collector/fetch-and-post.mjs [once|models|status|hosts|sources|lifecycle|daily|benchmarks]
 ```
-
-`due` runs every job that is due, as the timers do; `once` runs every scheduled job, due or not.
-From GitHub, the workflow's "Run workflow" button runs `due` now.
 
 `backfill-litellm` replays the weekly history of LiteLLM's price file (back to 2023) into the
 first-party archive, and `rebuild-records` reseeds the records page from the archive. Both are
@@ -128,6 +122,6 @@ sf db migrate   # apply schema changes
 `sf dev` reads server variables from a local `.env.server`. `sf publish` uploads that file's
 entries to the space as secrets and replaces what is stored there, so delete a local-dev
 `.env.server` before publishing. The real `INGEST_TOKEN` and `CRON_SECRET` live only on the
-platform, set with `sf env set`, and `INGEST_TOKEN` also in the repository's Actions secrets.
+platform, set with `sf env set`.
 
 `AGENTS.md` is the guide for coding agents working in this capsule.
